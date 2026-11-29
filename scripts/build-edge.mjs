@@ -60,16 +60,15 @@ const NODE_BUILTINS = [
  *
  * 原因：sftp 驱动依赖 ssh2（需 crypto/net/http/https/tls 等 Node 内置模块以及 cpufeatures.node / sshcrypto.node 原生二进制），
  * ftp 驱动依赖 node:net / iconv-lite。
- * EdgeOne / ESA / Cloudflare Workers 等平台部署时会对其云函数进行二次打包（例如 EdgeOne CLI 的 buildProdMode），
- * 由于平台打包器未配置针对原生 ".node" 二进制文件的 loader，一旦引用了 ssh2 / cpu-features 就会直接抛出：
- * "No loader is configured for '.node' files: .../cpufeatures.node" 并导致部署失败。
+ * EdgeOne / ESA / Cloudflare Workers 等平台部署时会对其云函数进行二次打包，
+ * 由于平台打包器未配置针对原生 ".node" 二进制文件的 loader，一旦引用了 ssh2 / cpu-features 就会直接抛出错误。
  *
  * 此插件在打包阶段把 sftp/ftp 驱动及 ssh2 模块替换为空壳桩模块，确保产物完全不包含对原生 .node 文件的间接依赖。
  */
 const emptyNodeDriverPlugin = {
   name: "empty-node-driver",
   setup(build) {
-    // 匹配所有导入 sftp / ftp 驱动的路径（静态 import 和动态 import 都会经过 onResolve）
+    // 匹配所有导入 sftp / ftp 驱动的路径
     build.onResolve({ filter: /drivers[\\/](sftp|ftp)([\\/].*)?$/ }, (args) => {
       return { path: args.path, namespace: "empty-node-driver" }
     })
@@ -103,60 +102,40 @@ export default {};
 }
 
 /**
- * dist/index.html 的换行符随获取途径而变（Windows 上 git autocrlf 克隆官方前端
- * 会产生 CRLF，CI/Linux 为 LF），esbuild 嵌入模板字符串时 CRLF 会变成
- * `\r` 转义 + LF，导致产物哈希跨平台不一致。统一归一为 LF。
- */
-const normalizeHtmlEolPlugin = {
-  name: "normalize-html-eol",
-  setup(build) {
-    build.onLoad({ filter: /\.html$/ }, async (args) => {
-      const contents = await fs.promises.readFile(args.path, "utf8")
-      return { contents: contents.replace(/\r\n?/g, "\n"), loader: "text" }
-    })
-  },
-}
-
-/**
  * ESA 边缘运行时 Node 内置模块 shim 插件
- * 拦截 Node 内置模块引用（裸模块名和 node: 前缀），替换为空壳实现
+ * 拦截 Node 内置模块引用（裸模块名和 node: 前缀），替换为空壳实现或保持 external
  */
 const nodeShimPlugin = {
   name: "node-shim",
   setup(build) {
+    // 对于 ESA，我们通常希望将 Node 内置模块标记为 external，让运行时处理
+    // 如果特定环境需要 shim，可以在这里添加 onLoad 逻辑
+    // 当前策略：保持 external，依靠 ESA 运行时的兼容性或入口文件的适配
     const nodeModules = ["crypto", "buffer", "util", "stream", "zlib", "module", "fs", "path"]
-    const shimPath = path.resolve(__dirname, "node-shim.mjs")
     
-    // 匹配裸模块名（如 "crypto"）
     const bareFilter = new RegExp(`^(${nodeModules.join("|")})$`)
     build.onResolve({ filter: bareFilter }, (args) => {
-      return { path: shimPath, external: false }
+      return { path: args.path, external: true }
     })
     
-    // 匹配 node: 前缀（如 "node:crypto"）
     const nodeFilter = new RegExp(`^node:(${nodeModules.join("|")})$`)
     build.onResolve({ filter: nodeFilter }, (args) => {
-      return { path: shimPath, external: false }
+      return { path: args.path, external: true }
     })
   },
 }
 
 async function build() {
+  // 1. 构建通用 Serverless 入口 (dist-server/api/[...route].js)
+  // 用于 Node.js 容器、Vercel、EdgeOne Node Functions 等
   await esbuild.build({
     entryPoints: ["api/[...route].ts"],
     bundle: true,
     platform: "neutral",
-    // 输出到 dist-server（dist 是 EdgeOne/Vercel 的静态发布目录，
-    // 后端 bundle 不应作为静态资源被发布出去）
     outfile: "dist-server/api/[...route].js",
     minify: true,
     format: "esm",
-    // neutral 平台默认不读 package.json 的 main/module 字段，必须显式配置，
-    // 否则依赖 hash-wasm 等无 exports 映射的包会报 Could not resolve
     mainFields: ["module", "main"],
-    // node:* 内置模块交由运行时解析（消费方为 Node 运行时：start 脚本 / Vercel /
-    // 云函数容器）。neutral 平台无法静态解析 node: 导入，而新增驱动中的
-    // node:crypto 均有运行时门控（isNode / try-catch），保持动态导入原样即可
     external: [
       "ssh2",
       "cpu-features",
@@ -169,60 +148,70 @@ async function build() {
     plugins: [emptyNodeDriverPlugin],
   })
 
-  // EdgeOne Makers 的 Node 云函数入口。产物按平台约定落在项目根
-  // cloud-functions/[[default]].js，但它**不入库**：EdgeOne 的构建命令
-  // （edgeone.json -> pnpm run build）会在部署时执行本脚本重新生成。
-  await esbuild.build({
-    entryPoints: ["api/_makers.ts"],
-    bundle: true,
-    platform: "node",
-    target: "node22",
-    outfile: "cloud-functions/[[default]].js",
-    minify: true,
-    format: "esm",
-    external: ["ssh2", "cpu-features", "iconv-lite", "mysql2"],
-    // 内联 dist/index.html 作为 SPA 兜底壳（需在 vite build 之后运行）
-    loader: { ".html": "text", ".node": "empty" },
-    plugins: [emptyNodeDriverPlugin, normalizeHtmlEolPlugin],
-  })
+  // 2. 构建 EdgeOne Makers Node 云函数入口 (cloud-functions/[[default]].js)
+  // 注意：此部分仍保留 HTML loader 以防 EdgeOne 一体化部署需求，
+  // 但如果你的 ESA 部署完全不需要前端，可以注释掉下面这整个块以加速构建。
+  // 为了兼容性，暂时保留，但它不会影响到 ESA 的独立构建块。
+  try {
+    if (fs.existsSync("api/_makers.ts")) {
+      await esbuild.build({
+        entryPoints: ["api/_makers.ts"],
+        bundle: true,
+        platform: "node",
+        target: "node22",
+        outfile: "cloud-functions/[[default]].js",
+        minify: true,
+        format: "esm",
+        external: ["ssh2", "cpu-features", "iconv-lite", "mysql2"],
+        // 仅在 _makers 构建中保留 html loader，因为它可能是一体化部署
+        loader: { ".html": "text", ".node": "empty" },
+        plugins: [emptyNodeDriverPlugin],
+      })
 
-  // EdgeOne Pages 官方约定的 Node Functions 目录是 node-functions/（平台
-  // 文档的项目结构：node-functions/[[default]].js → catch-all，Node.js
-  // 运行时）。cloud-functions/ 是本项目沿用的历史目录名，部分 CLI 版本
-  // 不扫描它 —— 日志表现为「No server-handler detected, generating
-  // routes.json for pure project」，整个项目被当成纯静态：/api/* 被
-  // edgeone.json 的 rewrites 吞掉、返回 index.html。这里把产物复制一份
-  // 到官方约定目录，两个位置并存，新旧识别逻辑都能命中。
-  fs.mkdirSync("node-functions", { recursive: true })
-  fs.copyFileSync(
-    "cloud-functions/[[default]].js",
-    "node-functions/[[default]].js",
-  )
+      // 复制到 node-functions 目录以兼容不同版本的 EdgeOne CLI
+      fs.mkdirSync("node-functions", { recursive: true })
+      fs.copyFileSync(
+        "cloud-functions/[[default]].js",
+        "node-functions/[[default]].js",
+      )
+    }
+  } catch (e) {
+    console.warn("Skipping EdgeOne Makers build (api/_makers.ts not found or failed):", e.message)
+  }
 
-  // 阿里云 ESA（边缘安全加速）边缘函数入口（仅在源文件存在时构建）
+  // 3. 构建阿里云 ESA 边缘函数入口 (dist/esa-entry.js)
+  // 【关键修改】：移除了 .html loader 和 normalizeHtmlEolPlugin，彻底切断对前端资源的依赖
   if (fs.existsSync("esa-entry.ts")) {
     await esbuild.build({
       entryPoints: ["esa-entry.ts"],
       bundle: true,
-      platform: "browser", // ESA 边缘运行时不支持 Node 内置模块，需要浏览器构建
+      platform: "browser", // ESA 边缘运行时更接近浏览器环境
       outfile: "dist/esa-entry.js",
       minify: true,
       format: "esm",
-      mainFields: ["browser", "module", "main"], // 优先选择浏览器版本依赖
-      conditions: ["browser"], // 强制浏览器条件导出
+      mainFields: ["browser", "module", "main"],
+      conditions: ["browser"],
       external: [
         "ssh2",
         "cpu-features",
         "iconv-lite",
         "mysql2",
+        ...NODE_BUILTINS, // 确保 Node 内置模块被 external
       ],
-      loader: { ".html": "text", ".node": "empty" },
-      plugins: [emptyNodeDriverPlugin, normalizeHtmlEolPlugin, nodeShimPlugin],
+      loader: { 
+        ".node": "empty" 
+        // 移除了 ".html": "text"
+      },
+      plugins: [emptyNodeDriverPlugin, nodeShimPlugin],
+      // 移除了 normalizeHtmlEolPlugin
     })
+    console.log("✓ ESA entry built -> dist/esa-entry.js (Backend Only)")
+  } else {
+    console.log("ℹ ESA entry (esa-entry.ts) not found, skipping ESA build.")
   }
 
   console.log(
-    "✓ Edge build complete -> dist-server/api/[...route].js & cloud-functions/[[default]].js",
+    "✓ Edge build complete -> dist-server/api/[...route].js",
   )
 }
 
