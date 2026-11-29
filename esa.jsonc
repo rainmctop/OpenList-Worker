@@ -1,8 +1,8 @@
 {
-  "name": "openlist",
-  "entry": "./dist/esa-entry.js",
+  "name": "openlist-backend",
+  "entry": "./dist-server/api/[...route].js",
   "installCommand": "pnpm install --no-frozen-lockfile",
-  "buildCommand": "pnpm run build",
+  "buildCommand": "pnpm run build:edge",
   "assets": {
     "directory": "./dist"
   }
